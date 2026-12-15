@@ -1,0 +1,163 @@
+"""Application container: builds and wires every component, owns background tasks."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from datetime import datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import text
+
+from app.config import Settings
+from app.db.session import get_sessionmaker
+from app.services.historical import HistoricalService
+from app.services.instruments import InstrumentService
+from app.services.market_data import MarketDataService
+from app.services.market_hub import MarketHub
+from app.services.options import GreeksService, OptionChainService
+from app.services.orders import OrderService
+from app.services.portfolio import PortfolioService
+from app.smartapi.http_client import SmartApiHttp
+from app.smartapi.order_ws import OrderUpdateFeed
+from app.smartapi.rate_limiter import RateLimiter, limits_from_settings
+from app.smartapi.session import BrokerSessionManager
+from app.smartapi.subscriptions import Change, SubscriptionManager
+from app.smartapi.ws_feed import MarketFeed
+
+log = logging.getLogger(__name__)
+IST = ZoneInfo("Asia/Kolkata")
+
+
+class Container:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.db = get_sessionmaker()
+        self.limiter = RateLimiter(limits_from_settings(settings), max_wait=settings.rate_limit_max_wait_seconds)
+        self.http = SmartApiHttp(settings, self.limiter)
+        self.session = BrokerSessionManager(settings, self.http, self.db)
+        self.subs = SubscriptionManager(settings.ws_max_subscriptions)
+        self.hub = MarketHub(settings.tick_stale_seconds, settings.redis_url)
+        self.feed = MarketFeed(
+            settings,
+            self.subs,
+            self.session.feed_credentials,
+            self.hub.on_tick,
+            on_auth_failure=self._on_feed_auth_failure,
+        )
+        self.instruments = InstrumentService(settings, self.db)
+        self.market = MarketDataService(self.session, self.instruments, self.hub, self.subs)
+        self.historical = HistoricalService(self.session, self.db)
+        self.greeks = GreeksService(settings, self.session)
+        self.options = OptionChainService(settings, self.instruments, self.hub, self.greeks)
+        self.portfolio = PortfolioService(settings, self.session)
+        self.orders = OrderService(settings, self.session, self.instruments, self.db)
+        self.order_feed = OrderUpdateFeed(settings, self.session.feed_credentials, self._on_order_update)
+        self._tasks: list[asyncio.Task[Any]] = []
+        self.started_at = datetime.now(tz=IST)
+        self.instrument_sync_error: str | None = None
+        self.session.add_listener(self._on_session_event)
+
+    # ------------------------------------------------------------------ lifecycle
+    async def start(self) -> None:
+        await self._check_migrations()
+        await self.hub.start()
+        if self.settings.instrument_auto_sync:
+            self._tasks.append(asyncio.create_task(self._instrument_scheduler(), name="instrument-scheduler"))
+        self.session.start_watcher()
+        try:
+            await self.session.restore()
+        except Exception:
+            log.exception("session restore failed")
+
+    async def stop(self) -> None:
+        for t in self._tasks:
+            t.cancel()
+        for t in self._tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await t
+        await self.session.stop_watcher()
+        await self.feed.stop()
+        await self.order_feed.stop()
+        await self.hub.stop()
+        await self.http.aclose()
+
+    async def _check_migrations(self) -> None:
+        """Refuse to run against an unmigrated database (run `alembic upgrade head`)."""
+        import os
+
+        from alembic.config import Config
+        from alembic.script import ScriptDirectory
+
+        cfg = Config(os.path.join(os.path.dirname(os.path.dirname(__file__)), "alembic.ini"))
+        cfg.set_main_option("script_location", os.path.join(os.path.dirname(os.path.dirname(__file__)), "alembic"))
+        head = ScriptDirectory.from_config(cfg).get_current_head()
+        async with self.db() as db:
+            try:
+                current = (await db.execute(text("SELECT version_num FROM alembic_version"))).scalar_one_or_none()
+            except Exception:
+                current = None
+        if current != head:
+            raise RuntimeError(
+                f"database schema is at revision {current!r} but code expects {head!r}; "
+                "run `alembic upgrade head` before starting the server"
+            )
+
+    # ------------------------------------------------------------------ events
+    async def _on_session_event(self, event: str) -> None:
+        if event == "authenticated":
+            try:
+                await self.apply_changes(await self.market.ensure_dashboard_subscriptions())
+            except Exception:
+                log.exception("could not set dashboard subscriptions")
+            self.feed.start()
+            self.order_feed.start()
+        elif event == "feed_token_changed":
+            await self.feed.restart()
+            await self.order_feed.stop()
+            self.order_feed.start()
+        elif event == "ended":
+            await self.feed.stop()
+            await self.order_feed.stop()
+            self.hub.clear()
+            self.portfolio.clear()
+
+    async def _on_feed_auth_failure(self, reason: str) -> None:
+        log.warning("market feed auth failure (%s); re-validating broker session", reason)
+        await self.session.revalidate()
+
+    async def _on_order_update(self, msg: dict[str, Any]) -> None:
+        await self.orders.on_order_ws(msg)
+        self.portfolio.invalidate("orders", "trades", "positions")
+
+    async def apply_changes(self, changes: list[Change]) -> None:
+        await self.feed.apply(changes)
+
+    # ------------------------------------------------------------------ instrument schedule
+    async def _instrument_scheduler(self) -> None:
+        s = self.settings
+        while True:
+            try:
+                last = await self.instruments.last_success_at()
+                now = datetime.now(tz=IST)
+                today_slot = now.replace(
+                    hour=s.instrument_refresh_hour_ist, minute=s.instrument_refresh_minute_ist, second=0, microsecond=0
+                )
+                last_slot = today_slot if now >= today_slot else today_slot - timedelta(days=1)
+                last_aware = last if last is None or last.tzinfo else last.replace(tzinfo=IST)
+                if last_aware is None or last_aware < last_slot:
+                    log.info("instrument master refresh due (last success: %s)", last_aware)
+                    await self.instruments.sync()
+                    self.instrument_sync_error = None
+                    if self.session.is_authenticated:
+                        await self.apply_changes(await self.market.ensure_dashboard_subscriptions())
+                next_slot = last_slot + timedelta(days=1)
+                await asyncio.sleep(max(60.0, (next_slot - datetime.now(tz=IST)).total_seconds()))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.instrument_sync_error = f"{type(exc).__name__}: {exc}"
+                log.exception("instrument master refresh failed; retrying in 15 minutes")
+                await asyncio.sleep(900)
