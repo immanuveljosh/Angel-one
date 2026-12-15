@@ -27,6 +27,8 @@ os.environ.update(
         "CORS_ORIGINS": '["http://localhost:3000"]',
         "INSTRUMENT_AUTO_SYNC": "false",
         "APP_ADMIN_USERNAME": "owner",
+        # unit tests log in many times in a row; the guard itself is tested with explicit settings
+        "LOGIN_MIN_INTERVAL_SECONDS": "0",
     }
 )
 from argon2 import PasswordHasher  # noqa: E402
@@ -51,8 +53,10 @@ from sqlalchemy import delete  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from app.db import models  # noqa: E402
 from app.db.session import get_sessionmaker  # noqa: E402
+from app.smartapi.constants import Route  # noqa: E402
 
 BASE = "https://apiconnect.test"
+RMS_OK = {"status": True, "message": "SUCCESS", "errorcode": "", "data": {"net": "0.00", "availablecash": "0.00"}}
 
 
 @pytest.fixture
@@ -86,6 +90,9 @@ async def db():
 @pytest.fixture
 def smartapi():
     with respx.mock(base_url=BASE, assert_all_called=False) as router:
+        # Every login now proves the API key with getRMS (loginByPassword/getProfile ignore it).
+        # Tests that care about getRMS add their own route for it, which replaces this default.
+        router.get(Route.RMS.value, name="rms_default").respond(200, json=RMS_OK)
         yield router
 
 

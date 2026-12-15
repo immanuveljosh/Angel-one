@@ -7,3 +7,10 @@ data
 tests
 .env
 *.log
+secrets
+backups
+*.db
+*.db-*
+*.sqlite*
+*.dump
+.env.*

@@ -45,7 +45,8 @@ export function DashboardView() {
       </div>
       <div className="grid gap-3 lg:grid-cols-3">
         <Panel title="Broker session">
-          <Kv k="State" v={<BrokerStateBadge state={broker.data?.state} />} />
+          <Kv k="Connection" v={<BrokerStateBadge state={broker.data?.connection_state ?? broker.data?.state} />} />
+          <Kv k="Authentication" v={<BrokerStateBadge state={broker.data?.state} />} />
           <Kv k="Client code" v={broker.data?.client_code ?? "—"} />
           <Kv k="Session expires" v={fmtDateTimeIST(broker.data?.session_expires_at)} />
           <Kv k="Last validated" v={fmtDateTimeIST(broker.data?.last_validated_at)} />

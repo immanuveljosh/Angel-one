@@ -1,4 +1,7 @@
 /** Response shapes of this application's backend (see backend/app/api/*). */
+import type { ConnectionState } from "@/lib/broker";
+
+export type { ConnectionState };
 
 export type BrokerState =
   | "DISCONNECTED"
@@ -6,7 +9,8 @@ export type BrokerState =
   | "AUTHENTICATED"
   | "TOKEN_EXPIRED"
   | "REAUTH_REQUIRED"
-  | "API_UNAVAILABLE";
+  | "API_UNAVAILABLE"
+  | "AUTH_FAILED";
 
 export type FeedState = string; // DISCONNECTED | CONNECTING | CONNECTED | RECONNECTING | AUTH_FAILED | STOPPED
 
@@ -71,8 +75,16 @@ export interface Instrument {
 }
 
 export interface BrokerStatus {
+  /** overall: authentication + REST + WebSockets (see lib/broker.ts) */
+  connection_state: ConnectionState;
+  degraded_reasons: string[];
+  /** authentication only */
   state: BrokerState;
+  broker: string;
+  /** masked, e.g. "A1****67" */
   client_code: string | null;
+  authenticated_at: string | null;
+  api_key_source: string | null;
   profile: Record<string, unknown> | null;
   jwt_expires_at: string | null;
   session_expires_at: string | null;
@@ -218,3 +230,100 @@ export interface WatchlistEntry {
 }
 
 export type BrokerRow = Record<string, unknown>;
+
+// ---------------------------------------------------------------- Angel One connection API
+export interface CredentialField {
+  configured: boolean;
+  masked: string | null;
+  source: string | null;
+}
+
+export interface AngelCredentials {
+  api_key: CredentialField;
+  client_code: CredentialField;
+  pin: CredentialField;
+  totp_secret: CredentialField;
+  complete: boolean;
+  updated_at: string | null;
+}
+
+export interface FeedStatus {
+  state: string;
+  connected_for_s: number | null;
+  last_message_age_s: number | null;
+  last_pong_age_s: number | null;
+  stale: boolean;
+  reconnects: number;
+  last_error: string | null;
+}
+
+export interface AngelStatus {
+  broker: string;
+  /** overall verdict: authentication + REST API + both WebSockets */
+  connection_state: ConnectionState;
+  connection_label: string;
+  degraded_reasons: string[];
+  /** connection_state === "CONNECTED" */
+  connected: boolean;
+  /** authentication only (independent of network health) */
+  state: BrokerState;
+  state_label: string;
+  authenticated: boolean;
+  client_code: string | null;
+  user_name: string | null;
+  authenticated_at: string | null;
+  session_expires_at: string | null;
+  seconds_to_session_expiry: number | null;
+  jwt_expires_at: string | null;
+  last_validated_at: string | null;
+  state_changed_at: string;
+  last_error: Record<string, unknown> | null;
+  api_key_configured: boolean;
+  api_key_source: string | null;
+  /** set when getRMS accepted the API key (login/getProfile do not check it) */
+  api_key_verified_at: string | null;
+  credentials_complete: boolean;
+  header_warnings: string[];
+  login_guard: {
+    consecutive_failures: number;
+    max_consecutive_failures: number;
+    blocked_until: string | null;
+    next_attempt_at: string | null;
+    in_progress: boolean;
+  };
+  api_reachable: boolean | null;
+  rest: { reachable: boolean | null; last_ok_at: string | null; last_failure_at: string | null };
+  websocket: {
+    market_feed: FeedStatus;
+    order_feed: FeedStatus;
+    auto_index_subscriptions: boolean;
+    subscriptions: number;
+    duplicate_requests_skipped: number;
+  };
+}
+
+export interface AngelProfile {
+  client_code: string | null;
+  name: string | null;
+  broker_id: string | null;
+  exchanges: string[];
+  products: string[];
+  last_login_time: string | null;
+  fetched_at: string;
+}
+
+export interface TestStep {
+  name: string;
+  status: "passed" | "failed" | "skipped";
+  detail: string;
+  duration_ms: number | null;
+  data: Record<string, unknown> | null;
+}
+
+export interface TestConnectionResult {
+  ok: boolean;
+  rest: "passed" | "failed" | "skipped";
+  websocket: "passed" | "failed" | "skipped";
+  steps: TestStep[];
+  status: AngelStatus;
+}

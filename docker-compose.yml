@@ -1,7 +1,8 @@
 # Production-style stack: PostgreSQL + Redis + FastAPI backend + Next.js frontend behind nginx.
-# 1) cp .env.example .env and fill in the secrets (see README)
-# 2) docker compose up -d --build
-# 3) open http://localhost:8080
+# 1) cp .env.example .env (non-secret settings only)
+# 2) create ./secrets/ once: cd backend && python -m app.cli init-secrets ../secrets
+# 3) docker compose up -d --build
+# 4) open http://localhost:8080
 name: nifty-terminal
 
 services:
@@ -10,7 +11,9 @@ services:
     environment:
       POSTGRES_DB: terminal
       POSTGRES_USER: terminal
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_PASSWORD_FILE: /run/secrets/database_password
+    secrets:
+      - database_password
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -35,8 +38,16 @@ services:
     env_file: .env
     environment:
       APP_ENV: production
-      DATABASE_URL: postgresql+asyncpg://terminal:${POSTGRES_PASSWORD}@postgres:5432/terminal
+      # no password in the URL: DATABASE_PASSWORD comes from /run/secrets/database_password
+      DATABASE_URL: postgresql+asyncpg://terminal@postgres:5432/terminal
       REDIS_URL: redis://redis:6379/0
+      SECRETS_DIR: /run/secrets
+    secrets:
+      - app_session_secret
+      - credentials_encryption_key
+      - credentials_encryption_previous_keys
+      - app_admin_password_hash
+      - database_password
     depends_on:
       postgres:
         condition: service_healthy
@@ -67,3 +78,17 @@ services:
 
 volumes:
   pgdata:
+
+# One file per secret in ./secrets/ (created by `python -m app.cli init-secrets ../secrets`; git-ignored).
+# They never appear in `docker inspect`, image layers or the process environment.
+secrets:
+  app_session_secret:
+    file: ./secrets/app_session_secret
+  credentials_encryption_key:
+    file: ./secrets/credentials_encryption_key
+  credentials_encryption_previous_keys:
+    file: ./secrets/credentials_encryption_previous_keys
+  app_admin_password_hash:
+    file: ./secrets/app_admin_password_hash
+  database_password:
+    file: ./secrets/database_password

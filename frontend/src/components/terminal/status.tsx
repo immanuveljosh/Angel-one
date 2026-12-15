@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 
+import { brokerStateLabel, feedTone } from "@/lib/broker";
 import { cn } from "@/lib/utils";
 import { fmtAge, fmtPrice } from "@/lib/format";
 import { freshnessOf, useMarket, useNow, type StampedSnapshot } from "@/lib/feed";
@@ -30,24 +31,23 @@ export function Pill({ tone, children, title }: { tone: Tone; children: React.Re
   );
 }
 
-export const BROKER_STATE_LABEL: Record<string, { label: string; tone: Tone }> = {
-  DISCONNECTED: { label: "Disconnected", tone: "muted" },
-  CONNECTING: { label: "Connecting", tone: "info" },
-  AUTHENTICATED: { label: "Authenticated", tone: "ok" },
-  TOKEN_EXPIRED: { label: "Token expired", tone: "warn" },
-  REAUTH_REQUIRED: { label: "Reauthentication required", tone: "bad" },
-  API_UNAVAILABLE: { label: "API unavailable", tone: "bad" },
-};
-
-export function BrokerStateBadge({ state }: { state: string | undefined }) {
-  const s = (state && BROKER_STATE_LABEL[state]) || { label: state ?? "Unknown", tone: "muted" as Tone };
-  return <Pill tone={s.tone}>{s.label}</Pill>;
+/** Connection state (CONNECTED / DEGRADED / ...) or authentication state badge. */
+export function BrokerStateBadge({ state, title }: { state: string | null | undefined; title?: string }) {
+  const s = brokerStateLabel(state);
+  return (
+    <Pill tone={s.tone} title={title}>
+      {s.label}
+    </Pill>
+  );
 }
 
-export function FeedStateBadge({ state }: { state: string | undefined }) {
-  const tone: Tone =
-    state === "CONNECTED" ? "ok" : state === "CONNECTING" || state === "RECONNECTING" ? "warn" : state ? "bad" : "muted";
-  return <Pill tone={tone}>Feed {state ?? "unknown"}</Pill>;
+export function FeedStateBadge({ state, stale, label = "Feed" }: { state: string | undefined; stale?: boolean; label?: string }) {
+  return (
+    <Pill tone={feedTone(state, stale)}>
+      {label} {state ?? "unknown"}
+      {stale ? " · stale" : ""}
+    </Pill>
+  );
 }
 
 /** LIVE only when a WebSocket tick arrived within the stale threshold over an open socket. */

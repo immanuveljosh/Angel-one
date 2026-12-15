@@ -30,6 +30,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from app.config import Settings
 from app.smartapi.constants import WS_TO_EXCH_SEG, WsAction, WsMode
+from app.smartapi.credentials import ApiKeyHolder
 from app.smartapi.subscriptions import Change, SubKey, SubscriptionManager, batch_changes
 from app.smartapi.ws_decoder import PacketError, Tick, decode_packet
 
@@ -62,8 +63,10 @@ class MarketFeed:
         on_auth_failure: Callable[[str], Awaitable[None]] | None = None,
         connect: Callable[..., Any] = websockets.connect,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        api_key: ApiKeyHolder | None = None,
     ) -> None:
         self._s = settings
+        self._api_key = api_key or ApiKeyHolder.from_settings(settings)
         self._sleep = sleep
         self.subs = subs
         self._credentials = credentials
@@ -74,6 +77,9 @@ class MarketFeed:
         self._ws: Any = None
         self._send_lock = asyncio.Lock()
         self._pending_corr: dict[str, list[SubKey]] = {}
+        # What this connection has actually been sent (reset on every connect): no duplicate requests.
+        self._sent: dict[SubKey, WsMode] = {}
+        self.duplicates_skipped = 0
 
         self.state = FeedState.STOPPED
         self.connected_at: float | None = None
@@ -123,8 +129,16 @@ class MarketFeed:
     async def _send_request(self, action: WsAction, mode: WsMode, tokens: dict[int, list[str]]) -> None:
         if self._ws is None:
             return
+        flat = []
+        for ex, ts in tokens.items():
+            for tok in ts:
+                key = SubKey(WS_TO_EXCH_SEG[ex], tok)
+                sent = self._sent.get(key)
+                if (action == WsAction.SUBSCRIBE and sent == mode) or (action == WsAction.UNSUBSCRIBE and sent != mode):
+                    self.duplicates_skipped += 1  # already subscribed in this mode / not subscribed
+                    continue
+                flat.append((ex, tok))
         # keep individual messages modest in size
-        flat = [(ex, t) for ex, ts in tokens.items() for t in ts]
         for i in range(0, len(flat), 200):
             chunk = flat[i : i + 200]
             token_list: dict[int, list[str]] = {}
@@ -143,6 +157,12 @@ class MarketFeed:
                 self._pending_corr[corr] = [SubKey(WS_TO_EXCH_SEG[ex], t) for ex, t in chunk]
             async with self._send_lock:
                 await self._ws.send(orjson.dumps(payload).decode())
+            for ex, tok in chunk:
+                key = SubKey(WS_TO_EXCH_SEG[ex], tok)
+                if action == WsAction.SUBSCRIBE:
+                    self._sent[key] = mode
+                else:
+                    self._sent.pop(key, None)
 
     async def _resubscribe_all(self) -> None:
         for mode, tokens in sorted(self.subs.grouped().items()):
@@ -159,7 +179,7 @@ class MarketFeed:
                 await self._sleep(2.0)
                 continue
             client_code, jwt_token, feed_token = creds
-            api_key = self._s.smartapi_api_key.get_secret_value() if self._s.smartapi_api_key else ""
+            api_key = self._api_key.get() or ""
             headers = {
                 "Authorization": f"Bearer {jwt_token}",
                 "x-api-key": api_key,
@@ -178,6 +198,7 @@ class MarketFeed:
                     max_size=2**20,
                 ) as ws:
                     self._ws = ws
+                    self._sent = {}
                     self.state = FeedState.CONNECTED
                     self.connected_at = time.time()
                     self.last_message_at = time.time()
@@ -281,6 +302,12 @@ class MarketFeed:
         await self._on_tick(tick)
 
     # ------------------------------------------------------------------ diagnostics
+    def is_stale(self, now: float | None = None) -> bool:
+        """Connected, but nothing (data or heartbeat pong) received for ws_stale_seconds."""
+        if self.state != FeedState.CONNECTED or self.last_message_at is None:
+            return False
+        return (now or time.time()) - self.last_message_at > self._s.ws_stale_seconds
+
     def snapshot(self) -> dict[str, Any]:
         now = time.time()
         return {
@@ -289,11 +316,15 @@ class MarketFeed:
             "connected_for_s": round(now - self.connected_at, 1) if self.connected_at else None,
             "last_message_age_s": round(now - self.last_message_at, 1) if self.last_message_at else None,
             "last_pong_age_s": round(now - self.last_pong_at, 1) if self.last_pong_at else None,
+            "stale": self.is_stale(now),
+            "stale_after_s": self._s.ws_stale_seconds,
             "reconnect_count": self.reconnect_count,
             "packets": self.packets,
             "decode_errors": self.decode_errors,
             "last_error": self.last_error,
             "subscriptions": self.subs.count(),
+            "subscriptions_sent": len(self._sent),
+            "duplicate_requests_skipped": self.duplicates_skipped,
             "subscription_limit": self._s.ws_max_subscriptions,
             "consumers": self.subs.consumers_snapshot(),
             "failed_subscriptions": [

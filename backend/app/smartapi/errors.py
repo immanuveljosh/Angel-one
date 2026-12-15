@@ -11,11 +11,15 @@ from typing import Any
 
 SESSION_INVALID_CODES = {"AG8001", "AG8002", "AG8003", "AB1010", "AB1011"}
 REFRESH_INVALID_CODES = {"AB8050", "AB8051"}
+# Returned by secured data APIs (getRMS, quote...) as {"success": false, "errorCode": "AG8004"}.
+# loginByPassword and getProfile do NOT check the API key (verified against the live API).
+INVALID_API_KEY_CODES = {"AG8004"}
 
 ERROR_DESCRIPTIONS = {
     "AG8001": "Invalid Token",
     "AG8002": "Token Expired",
     "AG8003": "Token missing",
+    "AG8004": "Invalid API Key",
     "AB8050": "Invalid Refresh Token",
     "AB8051": "Refresh Token Expired",
     "AB1000": "Invalid Email Or Password",
@@ -118,6 +122,14 @@ def classify(*, http_status: int, body: dict[str, Any] | None, text: str, route:
     if http_status >= 500:
         return ApiUnavailableError(f"SmartAPI HTTP {http_status}", http_status=http_status, route=route)
     if body is None:
+        if http_status == 403 and route.endswith("loginByPassword"):
+            # Seen live: Angel One answers rapid repeated logins with a non-JSON 403. That is a refusal to
+            # process the request (throttling), not a verdict on the credentials.
+            return RateLimitedError(
+                "Angel One refused the login request (HTTP 403); too many logins in a short time - wait and retry",
+                http_status=403,
+                route=route,
+            )
         if http_status in (401, 403):
             return SessionExpiredError(f"SmartAPI HTTP {http_status} (non-JSON)", http_status=http_status, route=route)
         return ApiUnavailableError(
@@ -129,7 +141,10 @@ def classify(*, http_status: int, body: dict[str, Any] | None, text: str, route:
     message = str(body.get("message") or ERROR_DESCRIPTIONS.get(code or "", "SmartAPI error"))
     status_ok = body.get("status") is True or body.get("success") is True
 
-    if error_type == "TokenException" or (code in SESSION_INVALID_CODES):
+    # getRMS answers a logged-out session with {"message": "Invalid Token", "errorcode": "AB1007"} (seen live);
+    # AB1007 is a generic code, so the message decides.
+    token_message = message.strip().lower() in {"invalid token", "token expired", "token missing"}
+    if error_type == "TokenException" or code in SESSION_INVALID_CODES or token_message:
         return SessionExpiredError(message, code=code, http_status=http_status, error_type=error_type, route=route)
     if code in REFRESH_INVALID_CODES:
         return RefreshTokenInvalidError(message, code=code, http_status=http_status, route=route)

@@ -22,7 +22,7 @@ def _ensure_sqlite_dir(url: str) -> None:
 def get_engine() -> AsyncEngine:
     global _engine, _sessionmaker
     if _engine is None:
-        url = get_settings().database_url
+        url = get_settings().sqlalchemy_url
         _ensure_sqlite_dir(url)
         kwargs: dict[str, object] = {"pool_pre_ping": True}
         if url.startswith("sqlite"):

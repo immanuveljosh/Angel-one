@@ -32,6 +32,7 @@ from app.container import Container
 from app.db.models import BrokerSession
 from app.services.orders import PlaceOrderRequest
 from app.smartapi.constants import QuoteMode
+from app.smartapi.credentials import mask
 from app.smartapi.errors import TradingDisabledError
 from app.smartapi.session import BrokerState
 
@@ -71,8 +72,9 @@ async def test_01_login_validates_with_profile(live: Container) -> None:
     await live.session.login(client_code=code, pin=os.environ["LIVE_PIN"], totp=totp, actor="live-test")
     st = live.session.status()
     assert st["state"] == BrokerState.AUTHENTICATED
-    assert st["client_code"] == code
-    assert st["profile"] and st["profile"].get("clientcode") == code
+    assert st["client_code"] == mask(code)  # status never exposes the full client code
+    assert st["api_key_verified_at"] is not None  # getRMS accepted the API key
+    assert live.session.profile and live.session.profile.get("clientcode") == code
     assert st["session_expires_at"] is not None
 
 

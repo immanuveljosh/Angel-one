@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from app.smartapi.constants import Route
-from app.smartapi.errors import BrokerRejectedError, NotAuthenticatedError, SessionExpiredError
+from app.smartapi.errors import BrokerRejectedError, NotAuthenticatedError, RateLimitedError, SessionExpiredError
 from app.smartapi.http_client import SmartApiHttp
 from app.smartapi.rate_limiter import RateLimiter, limits_from_settings
 from app.smartapi.session import IST, BrokerSessionManager, BrokerState, next_ist_midnight
@@ -85,7 +85,7 @@ async def test_login_rejected_never_reports_connected(settings, db, smartapi):
     mgr, http = make_mgr(settings, db)
     with pytest.raises(BrokerRejectedError):
         await mgr.login(client_code="A123456", pin="1234", totp="000000")
-    assert mgr.state == BrokerState.DISCONNECTED
+    assert mgr.state == BrokerState.AUTH_FAILED
     assert mgr.status()["last_error"]["message"] == "Invalid totp"
     assert mgr.feed_credentials() is None
     await http.aclose()
@@ -97,7 +97,8 @@ async def test_login_profile_mismatch_is_rejected(settings, db, smartapi):
     mgr, http = make_mgr(settings, db)
     with pytest.raises(BrokerRejectedError):
         await mgr.login(client_code="A123456", pin="1234", totp="123456")
-    assert mgr.state == BrokerState.DISCONNECTED
+    assert mgr.state == BrokerState.AUTH_FAILED
+    assert mgr.feed_credentials() is None
     await http.aclose()
 
 
@@ -114,7 +115,9 @@ async def test_expired_token_is_refreshed_and_call_retried(settings, db, smartap
     smartapi.post(Route.LOGIN.value).respond(200, json=LOGIN_OK)
     rms = smartapi.get(Route.RMS.value)
     rms.side_effect = [
+        httpx.Response(200, json={"status": True, "data": {}}),  # API-key check during login
         httpx.Response(403, json=EXPIRED),
+        httpx.Response(200, json={"status": True, "data": {}}),  # session check after the refresh
         httpx.Response(200, json={"status": True, "data": {"net": "100"}}),
     ]
     refresh = smartapi.post(Route.GENERATE_TOKENS.value).respond(
@@ -138,7 +141,7 @@ async def test_expired_token_is_refreshed_and_call_retried(settings, db, smartap
     assert refresh.called
     body = refresh.calls[0].request.content
     assert b"refresh-token-111" in body
-    assert rms.calls[1].request.headers["Authorization"] == f"Bearer {JWT2}"
+    assert rms.calls[3].request.headers["Authorization"] == f"Bearer {JWT2}"
     assert mgr.state == BrokerState.AUTHENTICATED
     assert "feed_token_changed" in events
     await http.aclose()
@@ -147,7 +150,9 @@ async def test_expired_token_is_refreshed_and_call_retried(settings, db, smartap
 async def test_refresh_failure_requires_reauth(settings, db, smartapi):
     smartapi.post(Route.LOGIN.value).respond(200, json=LOGIN_OK)
     smartapi.get(Route.PROFILE.value).respond(200, json=PROFILE_OK)
-    smartapi.get(Route.RMS.value).respond(403, json=EXPIRED)
+    smartapi.get(Route.RMS.value).mock(
+        side_effect=[httpx.Response(200, json={"status": True, "data": {}}), httpx.Response(403, json=EXPIRED)]
+    )
     smartapi.post(Route.GENERATE_TOKENS.value).respond(
         200, json={"status": False, "message": "Refresh Token Expired", "errorcode": "AB8051", "data": None}
     )
@@ -173,7 +178,7 @@ async def test_midnight_expiry_is_enforced_locally(settings, db, smartapi):
     clock.t = datetime(2026, 12, 16, 0, 0, 5, tzinfo=IST)
     with pytest.raises(SessionExpiredError):
         await mgr.call("GET", Route.RMS)
-    assert not rms.called  # no request sent with an expired session
+    assert rms.call_count == 1  # only the login API-key check; nothing sent with an expired session
     assert mgr.state == BrokerState.REAUTH_REQUIRED
     await http.aclose()
 
@@ -253,3 +258,14 @@ def test_next_midnight():
     assert next_ist_midnight(datetime(2026, 12, 15, 0, 0, tzinfo=IST)) - datetime(
         2026, 12, 15, tzinfo=IST
     ) == timedelta(days=1)
+
+
+async def test_login_403_non_json_is_throttling_not_auth_failure(settings, db, smartapi):
+    """Seen live: rapid repeated logins get a non-JSON HTTP 403 from Angel One."""
+    smartapi.post(Route.LOGIN.value).respond(403, text="<html>Forbidden</html>")
+    mgr, http = make_mgr(settings, db)
+    with pytest.raises(RateLimitedError):
+        await mgr.login(client_code="A123456", pin="1234", totp="123456")
+    assert mgr.state == BrokerState.DISCONNECTED
+    assert "too many logins" in mgr.last_error["message"]
+    await http.aclose()

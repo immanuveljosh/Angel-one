@@ -165,7 +165,10 @@ function StatusBar() {
             Market {dash.data.market.phase.replaceAll("_", " ")}
           </Pill>
         ) : null}
-        <BrokerStateBadge state={broker.data?.state} />
+        <BrokerStateBadge
+          state={broker.data?.connection_state ?? broker.data?.state}
+          title={broker.data?.degraded_reasons?.length ? broker.data.degraded_reasons.join("; ") : undefined}
+        />
         <FeedStateBadge state={server?.feed_state ?? broker.data?.feed} />
         <Pill tone={socket === "open" ? "ok" : socket === "connecting" || socket === "reconnecting" ? "warn" : "bad"} title="Browser ↔ backend socket">
           UI link {socket}

@@ -18,7 +18,7 @@ _JWT_RE = re.compile(r"eyJ[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{5,}(?:\.[A-Za-z0-9_
 _BEARER_RE = re.compile(r"(?i)bearer\s+[A-Za-z0-9_\-\.=]+")
 _KV_RE = re.compile(
     r"(?i)(\"?(?:password|pin|totp|jwttoken|refreshtoken|feedtoken|authorization|x-privatekey|"
-    r"x-api-key|x-feed-token|api_key|apikey|secret|token)\"?\s*[:=]\s*\"?)([^\"\s,}]+)"
+    r"x-api-key|x-feed-token|api_key|apikey|secret|token|ticket)\"?\s*[:=]\s*\"?)([^\"\s,}&]+)"
 )
 
 _secrets: set[str] = set()
@@ -121,5 +121,11 @@ def configure_logging(level: str = "INFO", json_output: bool = True) -> None:
     root.handlers.clear()
     root.addHandler(handler)
     root.setLevel(level.upper())
+    # Uvicorn installs its own handlers (access log lines include query strings such as the one-time
+    # WebSocket ticket); route them through the redacting handler instead.
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        lg = logging.getLogger(name)
+        lg.handlers.clear()
+        lg.propagate = True
     for noisy in ("httpx", "httpcore", "websockets"):
         logging.getLogger(noisy).setLevel(logging.WARNING)

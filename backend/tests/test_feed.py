@@ -170,3 +170,69 @@ async def test_apply_sends_diffs_only_when_connected(settings):
     feed = MarketFeed(settings, sm, lambda: None, lambda t: None)
     await feed.apply(sm.add("x", "NSE", "1", WsMode.LTP))  # not connected: no error, replayed later
     assert sm.count() == 1
+
+
+# ------------------------------------------------------------------ production hardening
+async def test_no_duplicate_subscribe_requests_on_one_connection(settings):
+    """Resubscribe-on-connect racing with a diff must not send the same subscription twice."""
+    sm = SubscriptionManager()
+    feed = MarketFeed(settings, sm, lambda: None, lambda t: None)
+    sent: list = []
+    feed._ws = FakeSocket([], sent)
+    feed.state = FeedState.CONNECTED
+    changes = sm.add("dash", "NSE", "99926000", WsMode.QUOTE)
+    await feed._resubscribe_all()  # connect-time replay
+    await feed.apply(changes)  # the same change arriving as a diff
+    await feed.apply(changes)  # and again
+    subs = [json.loads(m) for m in sent]
+    assert len(subs) == 1 and subs[0]["action"] == 1
+    assert feed.snapshot()["duplicate_requests_skipped"] == 2
+    # a mode upgrade is sent (unsubscribe old + subscribe new), an unknown unsubscribe is not
+    await feed.apply(sm.add("chain", "NSE", "99926000", WsMode.SNAP_QUOTE))
+    assert [json.loads(m)["action"] for m in sent[1:]] == [0, 1]
+    await feed.apply(sm.remove_consumer("nobody"))
+    assert len(sent) == 3
+    # a new connection starts from scratch and replays everything once
+    feed._sent = {}
+    await feed._resubscribe_all()
+    assert len(sent) == 4 and feed.snapshot()["subscriptions_sent"] == 1
+
+
+def test_stale_detection_for_both_feeds(settings):
+    import time
+
+    from app.smartapi.order_ws import OrderUpdateFeed
+
+    feed = MarketFeed(settings, SubscriptionManager(), lambda: None, lambda t: None)
+    order = OrderUpdateFeed(settings, lambda: None, lambda m: None)
+    for f, connected in ((feed, FeedState.CONNECTED), (order, "CONNECTED")):
+        assert f.snapshot()["stale"] is False  # not connected: not "stale", just down
+        f.state = connected
+        f.last_message_at = time.time() - 5
+        assert f.snapshot()["stale"] is False
+        f.last_message_at = time.time() - settings.ws_stale_seconds - 1
+        assert f.snapshot()["stale"] is True
+    assert {"connected_for_s", "last_pong_age_s", "stale"} <= set(order.snapshot())
+
+
+def test_auto_index_subscriptions_are_configurable(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+    from app.services.market_data import DASHBOARD_CONSUMER
+
+    with TestClient(create_app()) as c:
+        cont = c.app.state.container
+        calls = []
+
+        async def ensure():
+            calls.append(1)
+            return cont.subs.set_consumer(DASHBOARD_CONSUMER, {("NSE", "99926000"): WsMode.QUOTE})
+
+        monkeypatch.setattr(cont.market, "ensure_dashboard_subscriptions", ensure)
+        c.portal.call(cont.sync_index_subscriptions)
+        c.portal.call(cont.sync_index_subscriptions)  # second login: idempotent
+        assert len(calls) == 2 and cont.subs.count() == 1
+        monkeypatch.setattr(cont.settings, "ws_auto_subscribe_indices", False)
+        c.portal.call(cont.sync_index_subscriptions)
+        assert cont.subs.count() == 0 and len(calls) == 2  # removed, and not re-added

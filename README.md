@@ -71,6 +71,37 @@ open http://localhost:8080
 * Terminate TLS in nginx, or in front of it, and keep `COOKIE_SECURE=true`. `CORS_ORIGINS` must contain the exact browser origin, because the market WebSocket checks `Origin`.
 * Health: `GET /healthz` (liveness) and `GET /readyz` (database reachable and instrument master loaded).
 
+### Secrets, backups and key rotation
+
+* Broker API key, MPIN, TOTP secret and the session tokens are stored only Fernet-encrypted
+  (`CREDENTIALS_ENCRYPTION_KEY`). The key is never written to the database, so a database backup on its
+  own reveals no secret. Store the key in a secret manager and **never in the same place as backups**.
+  Client code and the public profile fields (name, exchanges, products) are stored in clear text;
+  email and mobile number from the broker profile are never stored.
+* Losing the key makes the stored credentials and sessions unreadable: the app starts, logs which values
+  cannot be decrypted, and asks you to save the credentials again. Nothing is lost at Angel One.
+* Rotating the key:
+  1. `python -m app.cli gen-key` and set it as `CREDENTIALS_ENCRYPTION_KEY`; move the old key to
+     `CREDENTIALS_ENCRYPTION_PREVIOUS_KEYS`.
+  2. Stop the backend, run `python -m app.cli rotate-encryption-key` (re-encrypts every stored value in
+     one transaction), start the backend.
+  3. Remove the old key from `CREDENTIALS_ENCRYPTION_PREVIOUS_KEYS`.
+* Changing any broker credential (API key, client code, MPIN, TOTP secret) on the Broker Connection
+  page first logs the current session out at Angel One, then requires a fresh Connect.
+* `backend/data/` (SQLite database, logs) must not be copied into backups that are less protected than
+  the encryption key; with PostgreSQL, back up with `pg_dump` as usual.
+
+### Broker connection states
+
+The status separates **authentication** (does Angel One accept the session?) from **connectivity**
+(REST API and the two WebSockets). The overall state is one of `DISCONNECTED`, `CONNECTING`,
+`CONNECTED` (authenticated, REST answering, market and order-update feeds live), `DEGRADED`
+(authenticated but the REST API is unreachable or a feed is down or stale; the reasons are listed),
+`REAUTHENTICATION_REQUIRED` (midnight IST, refresh failure, changed credentials) and
+`AUTHENTICATION_FAILED`. Angel One ends every session at 12 midnight IST; the app never logs in on its
+own, and refuses concurrent logins, logins less than 5 s apart and, after 3 consecutive rejections,
+further attempts for 15 minutes (or until the credentials are re-saved).
+
 ## Tests
 
 ```bash
@@ -89,7 +120,7 @@ npm run typecheck && npm run lint && npm run build
 ```bash
 cd backend
 LIVE_SMARTAPI_API_KEY=... LIVE_CLIENT_CODE=... LIVE_PIN=... LIVE_TOTP_SECRET=... \
-  .venv/Scripts/python -m pytest -m live -v tests/test_live.py
+  .venv/Scripts/python -m pytest -m live -v tests/test_live.py tests/test_live_broker.py
 ```
 
 These tests log in, validate the session through the profile, import the master, and resolve NIFTY

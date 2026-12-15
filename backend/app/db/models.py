@@ -51,8 +51,9 @@ class BrokerCredential(TimestampMixin, Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     client_code: Mapped[str] = mapped_column(String(32), unique=True)
-    pin_enc: Mapped[str | None] = mapped_column(Text)  # stored only if owner opts in
-    totp_secret_enc: Mapped[str | None] = mapped_column(Text)  # stored only if owner opts in
+    api_key_enc: Mapped[str | None] = mapped_column(Text)
+    pin_enc: Mapped[str | None] = mapped_column(Text)
+    totp_secret_enc: Mapped[str | None] = mapped_column(Text)
 
 
 class BrokerSession(TimestampMixin, Base):

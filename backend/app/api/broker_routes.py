@@ -24,7 +24,11 @@ class BrokerLogin(BaseModel):
 
 @router.get("/status")
 async def status(c: Container = Depends(get_container), _u: str = Depends(current_user)) -> dict[str, Any]:
-    return c.session.status() | {"feed": c.feed.snapshot()["state"], "order_feed": c.order_feed.state}
+    return (
+        c.session.status()
+        | c.connection_status()
+        | {"feed": c.feed.snapshot()["state"], "order_feed": c.order_feed.state}
+    )
 
 
 @router.post("/login")

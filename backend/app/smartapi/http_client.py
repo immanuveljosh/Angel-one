@@ -20,8 +20,8 @@ import httpx
 import orjson
 
 from app.config import Settings
-from app.logging_setup import register_secret
 from app.smartapi.constants import NO_RETRY_ROUTES, ROUTE_CATEGORY, Route
+from app.smartapi.credentials import ApiKeyHolder
 from app.smartapi.errors import (
     ApiUnavailableError,
     RateLimitedError,
@@ -56,11 +56,16 @@ def _default_mac() -> str:
 
 
 class SmartApiHttp:
-    def __init__(self, settings: Settings, limiter: RateLimiter, transport: httpx.AsyncBaseTransport | None = None):
+    def __init__(
+        self,
+        settings: Settings,
+        limiter: RateLimiter,
+        transport: httpx.AsyncBaseTransport | None = None,
+        api_key: ApiKeyHolder | None = None,
+    ):
         self._settings = settings
         self._limiter = limiter
-        if settings.smartapi_api_key:
-            register_secret(settings.smartapi_api_key.get_secret_value())
+        self.api_key = api_key or ApiKeyHolder.from_settings(settings)
         self._client = httpx.AsyncClient(
             base_url=settings.smartapi_base_url.rstrip("/"),
             timeout=settings.smartapi_http_timeout_seconds,
@@ -75,7 +80,7 @@ class SmartApiHttp:
     # ------------------------------------------------------------------------------------------
     def base_headers(self) -> dict[str, str]:
         s = self._settings
-        api_key = s.smartapi_api_key.get_secret_value() if s.smartapi_api_key else ""
+        api_key = self.api_key.get() or ""
         return {
             "Content-Type": "application/json",
             "Accept": "application/json",
@@ -89,8 +94,8 @@ class SmartApiHttp:
 
     def header_warnings(self) -> list[str]:
         w: list[str] = []
-        if not self._settings.smartapi_api_key:
-            w.append("SMARTAPI_API_KEY is not configured")
+        if not self.api_key.configured:
+            w.append("Angel One API key is not configured (save it on the Broker Connection page)")
         if not self._settings.smartapi_client_public_ip:
             w.append(
                 "SMARTAPI_CLIENT_PUBLIC_IP is not configured; X-ClientPublicIP falls back to the local IP. "

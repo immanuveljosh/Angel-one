@@ -25,6 +25,7 @@ IST = ZoneInfo("Asia/Kolkata")
 
 # Indices shown on the dashboard, resolved BY NAME from the instrument master (never by token).
 DASHBOARD_INDICES: list[tuple[str, str]] = [("NSE", "NIFTY"), ("NSE", "BANKNIFTY")]
+DASHBOARD_CONSUMER = "system:dashboard"
 
 
 def _num(v: Any) -> float | None:
@@ -169,7 +170,7 @@ class MarketDataService:
                 items[(inst.exch_seg, inst.token)] = WsMode.QUOTE
             else:
                 log.warning("dashboard index %s/%s not found in instrument master", exch, name)
-        return self._subs.set_consumer("system:dashboard", items)
+        return self._subs.set_consumer(DASHBOARD_CONSUMER, items)
 
     async def dashboard(self) -> dict[str, Any]:
         rows = []
